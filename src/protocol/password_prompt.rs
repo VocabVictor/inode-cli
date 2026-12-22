@@ -1,7 +1,7 @@
 use super::{Session, authentication_summary, endpoint};
 use anyhow::{Result, bail, ensure};
 use reqwest::cookie::CookieStore;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) fn challenge_type(doc: &roxmltree::Document<'_>) -> Option<&'static str> {
     let field = |name| {
@@ -29,23 +29,21 @@ impl Session {
         password: &str,
     ) -> Result<()> {
         let body = Zeroizing::new(
-            url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("user_name", username)
-                .append_pair("password", password)
-                .append_pair("type", "PROMPTPWD")
-                .finish(),
+            url::form_urlencoded::Serializer::new(String::with_capacity(
+                (username.len() + password.len()) * 3 + 64,
+            ))
+            .append_pair("user_name", username)
+            .append_pair("password", password)
+            .append_pair("type", "PROMPTPWD")
+            .finish(),
         );
         let url = endpoint(&self.gateway, "/wnm/login/login_result.json")?;
         let (status, headers, reply) = tokio::time::timeout(
             self.timeout,
-            self.single_request(
-                &url,
-                Some(&body),
-                false,
-                "application/x-www-form-urlencoded",
-            ),
+            self.single_request(&url, Some(body), false, "application/x-www-form-urlencoded"),
         )
         .await??;
+        let reply = Zeroizing::new(reply);
         ensure!(
             status.is_success(),
             "password reminder continuation rejected: HTTP {}; no automatic retries",
@@ -74,10 +72,22 @@ impl Session {
     }
 }
 
+#[derive(serde::Deserialize)]
 struct Reply {
+    #[serde(default)]
     result: String,
+    #[serde(default, rename = "type")]
     kind: String,
+    #[serde(default, rename = "errorMsg")]
     message: String,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.result.zeroize();
+        self.kind.zeroize();
+        self.message.zeroize();
+    }
 }
 
 // The web page receives JSON; some gateways answer the client with the XML login format.
@@ -86,13 +96,8 @@ fn parse_reply(body: &[u8]) -> Option<Reply> {
         .ok()?
         .trim_start_matches('\u{feff}')
         .trim();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-        let get = |k: &str| v[k].as_str().unwrap_or("").to_owned();
-        return Some(Reply {
-            result: get("result"),
-            kind: get("type"),
-            message: get("errorMsg"),
-        });
+    if let Ok(reply) = serde_json::from_str::<Reply>(text) {
+        return Some(reply);
     }
     let doc = super::discovery::xml(text).ok()?;
     let field = |name: &str| {
@@ -114,23 +119,19 @@ fn describe(headers: &hyper::HeaderMap, body: &[u8]) -> String {
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("none");
-    let start = body
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .map(|b| {
-            if b.is_ascii_graphic() {
-                (*b as char).to_string()
-            } else {
-                format!("0x{b:02x}")
-            }
+        .and_then(|value| value.split(';').next())
+        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "application/json" => "json",
+            "application/xml" | "text/xml" => "xml",
+            "text/html" => "html",
+            _ => "other",
         })
-        .unwrap_or_else(|| "empty".into());
+        .unwrap_or("none");
     let html = String::from_utf8_lossy(&body[..body.len().min(512)])
         .to_ascii_lowercase()
         .contains("<html");
     format!(
-        "content-type={content_type}, {} bytes, starts with {start}, html={html}",
+        "content-type={content_type}, {} bytes, html={html}",
         body.len()
     )
 }

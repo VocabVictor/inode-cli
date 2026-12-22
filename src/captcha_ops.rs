@@ -2,14 +2,22 @@
 
 use crate::captcha_cnn::{GH, GW, Tensor};
 
-pub(crate) fn softmax(x: &[f32]) -> Vec<f32> {
+pub(crate) fn softmax(mut x: Vec<f32>) -> Vec<f32> {
     let m = x.iter().cloned().fold(f32::MIN, f32::max);
-    let e: Vec<f32> = x.iter().map(|v| (v - m).exp()).collect();
-    let s: f32 = e.iter().sum();
-    e.iter().map(|v| v / s).collect()
+    for v in &mut x {
+        *v = (*v - m).exp();
+    }
+    let s: f32 = x.iter().sum();
+    for v in &mut x {
+        *v /= s;
+    }
+    x
 }
-pub(crate) fn relu(x: &[f32]) -> Vec<f32> {
-    x.iter().map(|v| v.max(0.0)).collect()
+pub(crate) fn relu(mut x: Vec<f32>) -> Vec<f32> {
+    for v in &mut x {
+        *v = v.max(0.0);
+    }
+    x
 }
 
 /// conv 3x3 pad1 same-size. 输入 cin x h x w，权重 (cout,cin,3,3)，输出 cout x h x w（扁平）。
@@ -17,27 +25,31 @@ pub(crate) fn conv(x: &[f32], cin: usize, h: usize, w: usize, wt: &Tensor, b: &T
     let cout = wt.shape[0];
     let mut out = vec![0f32; cout * h * w];
     for oc in 0..cout {
-        for oy in 0..h {
-            for ox in 0..w {
-                let mut acc = b.data[oc];
-                for ic in 0..cin {
-                    for ky in 0..3usize {
-                        let iy = oy as isize + ky as isize - 1;
-                        if iy < 0 || iy >= h as isize {
-                            continue;
-                        }
-                        for kx in 0..3usize {
-                            let ix = ox as isize + kx as isize - 1;
-                            if ix < 0 || ix >= w as isize {
-                                continue;
-                            }
-                            let xv = x[(ic * h + iy as usize) * w + ix as usize];
-                            let wv = wt.data[((oc * cin + ic) * 3 + ky) * 3 + kx];
-                            acc += xv * wv;
+        let plane = &mut out[oc * h * w..(oc + 1) * h * w];
+        plane.fill(b.data[oc]);
+        // Accumulate each kernel position across contiguous rows. The inner
+        // loop is vectorizable while preserving each output's summation order.
+        for ic in 0..cin {
+            for ky in 0..3usize {
+                let y_start = usize::from(ky == 0);
+                let y_end = h.saturating_sub(usize::from(ky == 2));
+                for kx in 0..3usize {
+                    let x_start = usize::from(kx == 0);
+                    let x_end = w.saturating_sub(usize::from(kx == 2));
+                    if x_start >= x_end {
+                        continue;
+                    }
+                    let weight = wt.data[((oc * cin + ic) * 3 + ky) * 3 + kx];
+                    for oy in y_start..y_end {
+                        let iy = oy + ky - 1;
+                        let start = (ic * h + iy) * w + x_start + kx - 1;
+                        let input = &x[start..start + x_end - x_start];
+                        let output = &mut plane[oy * w + x_start..oy * w + x_end];
+                        for (acc, &v) in output.iter_mut().zip(input) {
+                            *acc += v * weight;
                         }
                     }
                 }
-                out[(oc * h + oy) * w + ox] = acc;
             }
         }
     }
@@ -140,14 +152,47 @@ mod tests {
 
     #[test]
     fn softmax_normalizes_and_preserves_order() {
-        let p = softmax(&[1.0, 3.0, 2.0]);
+        let p = softmax(vec![1.0, 3.0, 2.0]);
         assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!(p[1] > p[2] && p[2] > p[0]);
     }
 
     #[test]
     fn relu_clamps_negatives() {
-        assert_eq!(relu(&[-1.0, 0.0, 2.5]), vec![0.0, 0.0, 2.5]);
+        assert_eq!(relu(vec![-1.0, 0.0, 2.5]), vec![0.0, 0.0, 2.5]);
+    }
+
+    #[test]
+    fn vectorizable_convolution_preserves_scalar_accumulation_order() {
+        let (cin, cout, h, w) = (2, 2, 4, 5);
+        let input: Vec<_> = (0..cin * h * w).map(|i| (i as f32 - 20.0) / 17.0).collect();
+        let weights: Vec<_> = (0..cout * cin * 9)
+            .map(|i| (i as f32 - 18.0) / 13.0)
+            .collect();
+        let kernel = tensor(&[cout, cin, 3, 3], &weights);
+        let bias = tensor(&[cout], &[0.3, -0.7]);
+        let mut reference = Vec::new();
+        for oc in 0..cout {
+            for oy in 0..h {
+                for ox in 0..w {
+                    let mut acc = bias.data[oc];
+                    for ic in 0..cin {
+                        for ky in 0..3 {
+                            for kx in 0..3 {
+                                let iy = oy as isize + ky as isize - 1;
+                                let ix = ox as isize + kx as isize - 1;
+                                if (0..h as isize).contains(&iy) && (0..w as isize).contains(&ix) {
+                                    acc += input[(ic * h + iy as usize) * w + ix as usize]
+                                        * weights[((oc * cin + ic) * 3 + ky) * 3 + kx];
+                                }
+                            }
+                        }
+                    }
+                    reference.push(acc);
+                }
+            }
+        }
+        assert_eq!(conv(&input, cin, h, w, &kernel, &bias), reference);
     }
 
     #[test]

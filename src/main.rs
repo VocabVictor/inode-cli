@@ -7,17 +7,18 @@ use inode_cli::{
 use ipnet::Ipv4Net;
 use serde::Serialize;
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::PathBuf,
     time::Duration,
 };
 use url::Url;
 mod captcha;
 mod connection;
+mod credentials;
 mod readiness;
 use connection::connected;
+use credentials::credentials;
 use inode_cli::captcha_cnn;
-use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
@@ -80,7 +81,7 @@ struct LoginArgs {
     #[arg(long)]
     manual_captcha: bool,
     /// Minimum confidence to submit an auto-recognized CAPTCHA (0-1).
-    #[arg(long, default_value_t = 0.90)]
+    #[arg(long, default_value_t = 0.90, value_parser = parse_confidence)]
     captcha_confidence: f32,
 }
 #[derive(Args)]
@@ -102,6 +103,21 @@ struct ConnectArgs {
     /// Tunnel interface MTU. The protocol carries no MTU, so this is a local choice.
     #[arg(long, default_value_t = 1400, value_parser = clap::value_parser!(u16).range(576..=1500))]
     mtu: u16,
+    /// Enable Linux TUN segmentation and receive offload for bulk transfers.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    linux_offload: bool,
+}
+
+fn parse_confidence(value: &str) -> std::result::Result<f32, String> {
+    let number: f32 = value
+        .parse()
+        .map_err(|_| "Invalid CAPTCHA confidence".to_owned())?;
+    if (0.0..=1.0).contains(&number) {
+        Ok(number)
+    } else {
+        Err("CAPTCHA confidence must be a finite number between 0 and 1".into())
+    }
 }
 
 fn session_with_keepalive(args: &GatewayArgs, keepalive: Option<Duration>) -> Result<Session> {
@@ -122,49 +138,17 @@ fn session(args: &GatewayArgs) -> Result<Session> {
         .map(|p| Url::parse(&p))
         .transpose()
         .context("Invalid proxy URL")?;
-    Ok(Session::new(
+    Session::new(
         protocol::gateway(&args.gateway)?,
         ca.as_deref(),
         args.servercert.as_deref(),
         Duration::from_secs(args.timeout),
     )?
-    .with_proxy(proxy))
-}
-
-fn credentials(args: &LoginArgs) -> Result<(String, Zeroizing<String>)> {
-    let username = if let Some(user) = &args.user {
-        user.clone()
-    } else {
-        ensure!(!args.password_stdin, "--password-stdin requires --user");
-        print!("Username: ");
-        io::stdout().flush()?;
-        let mut user = String::new();
-        io::stdin().read_line(&mut user)?;
-        user.trim().to_owned()
-    };
-    ensure!(
-        !username.is_empty() && !username.chars().any(char::is_control),
-        "Invalid username"
-    );
-    let password = if args.password_stdin {
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        ensure!(line.len() <= 4096, "Password input too long");
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        line
-    } else {
-        rpassword::prompt_password("Password: ")?
-    };
-    ensure!(!password.is_empty(), "Password is required");
-    Ok((username, Zeroizing::new(password)))
+    .with_proxy(proxy)
 }
 
 async fn login(args: &LoginArgs, connect: Option<&ConnectArgs>) -> Result<()> {
+    credentials::protect_process().context("Unable to protect VPN credentials from core dumps")?;
     let keepalive = connect.map(|c| Duration::from_secs(c.keepalive));
     let s = session_with_keepalive(&args.gateway, keepalive)?;
     let info = s.discover(args.gateway.domain.as_deref()).await?;
@@ -173,13 +157,7 @@ async fn login(args: &LoginArgs, connect: Option<&ConnectArgs>) -> Result<()> {
         "Gateway requires unsupported SMS/SSO authentication"
     );
     if let Some(connect) = connect {
-        let ips: Vec<_> = tokio::net::lookup_host((
-            s.gateway.host_str().unwrap(),
-            s.gateway.port_or_known_default().unwrap(),
-        ))
-        .await?
-        .map(|s| s.ip())
-        .collect();
+        let ips = s.protected_addresses().await?;
         platform::validate_routes(&connect.route, &ips)?;
     }
     let (user, password) = credentials(args)?;
@@ -236,11 +214,7 @@ async fn run(cli: Cli) -> Result<()> {
             let available = match platform {
                 Platform::Linux => std::path::Path::new("/dev/net/tun").exists(),
                 Platform::Macos => true,
-                Platform::Windows => std::env::current_exe()?
-                    .parent()
-                    .unwrap()
-                    .join("wintun.dll")
-                    .is_file(),
+                Platform::Windows => platform::wintun_path().is_ok(),
             };
             println!(
                 "{}",
@@ -265,7 +239,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Authenticate(args) => login(&args, None).await?,
         Commands::Connect(args) => login(&args.login, Some(&args)).await?,
         Commands::CaptchaTest { file } => {
-            let bytes = std::fs::read(&file)?;
+            let bytes = inode_cli::captcha_image::read_file(&file)?;
             match captcha_cnn::Model::load().solve(&bytes) {
                 Some((s, c)) => println!("{s}\t{c:.3}"),
                 None => println!("<no-4-glyphs>\t0"),
@@ -278,7 +252,11 @@ async fn run(cli: Cli) -> Result<()> {
 #[tokio::main]
 async fn main() {
     if let Err(error) = run(Cli::parse()).await {
-        eprintln!("Error: {error:#}");
+        let message: String = format!("{error:#}")
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        eprintln!("Error: {message}");
         std::process::exit(2);
     }
 }

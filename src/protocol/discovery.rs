@@ -1,6 +1,7 @@
 use super::MAX_BODY;
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
+use std::fmt::Write;
 use url::Url;
 use zeroize::Zeroizing;
 #[derive(Clone, Debug)]
@@ -32,12 +33,14 @@ pub fn gateway(value: &str) -> Result<Url> {
 
 pub fn endpoint(base: &Url, value: &str) -> Result<Url> {
     ensure!(
-        !value.chars().any(char::is_control),
+        value.len() <= 8192 && !value.chars().any(char::is_control),
         "Invalid gateway endpoint"
     );
     let url = base.join(value).context("Invalid gateway endpoint")?;
     ensure!(
-        url.origin() == base.origin()
+        url.scheme() == "https"
+            && base.scheme() == "https"
+            && url.origin() == base.origin()
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none(),
@@ -51,7 +54,14 @@ pub(super) fn xml(body: &str) -> Result<Document<'_>> {
         body.len() <= MAX_BODY && !body.contains("<!DOCTYPE") && !body.contains("<!ENTITY"),
         "Unsupported XML response"
     );
-    Document::parse(body).map_err(|_| anyhow::anyhow!("Gateway response is not supported H3C XML"))
+    Document::parse_with_options(
+        body,
+        roxmltree::ParsingOptions {
+            nodes_limit: 16_384,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow::anyhow!("Gateway response is not supported H3C XML"))
 }
 
 fn child_text<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<&'a str> {
@@ -151,23 +161,27 @@ pub fn gateway_info(base: &Url, body: &str) -> Result<GatewayInfo> {
     })
 }
 
-pub fn login_body(username: &str, password: &str) -> String {
+pub fn login_body(username: &str, password: &str) -> Zeroizing<String> {
     login_body_with_captcha(username, password, None)
 }
 
-fn native_url_encode(value: &str) -> String {
-    let mut result = String::new();
+fn native_url_encode(value: &str) -> Zeroizing<String> {
+    let mut result = Zeroizing::new(String::with_capacity(value.len() * 3));
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => result.push(byte as char),
             b' ' => result.push('+'),
-            _ => result.push_str(&format!("%{byte:02X}")),
+            _ => write!(result, "%{byte:02X}").expect("Writing to a String cannot fail"),
         }
     }
     result
 }
 
-pub fn login_body_with_captcha(username: &str, password: &str, captcha: Option<&str>) -> String {
+pub fn login_body_with_captcha(
+    username: &str,
+    password: &str,
+    captcha: Option<&str>,
+) -> Zeroizing<String> {
     login_body_with_client(username, password, captcha, None)
 }
 
@@ -176,7 +190,7 @@ pub fn login_body_with_client(
     password: &str,
     captcha: Option<&str>,
     client: Option<&super::ClientInfo>,
-) -> String {
+) -> Zeroizing<String> {
     fn escape(s: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -184,9 +198,11 @@ pub fn login_body_with_client(
             .replace('"', "&quot;")
             .replace('\'', "&apos;")
     }
-    let code = captcha
-        .map(|v| format!("<vldCode>{}</vldCode>", escape(v)))
-        .unwrap_or_default();
+    let code = Zeroizing::new(
+        captcha
+            .map(|v| format!("<vldCode>{}</vldCode>", escape(v)))
+            .unwrap_or_default(),
+    );
     let metadata = client
         .map(|c| {
             format!(
@@ -197,14 +213,24 @@ pub fn login_body_with_client(
             )
         })
         .unwrap_or_default();
-    let xml = Zeroizing::new(format!(
-        "<data><username>{}</username><password>{}</password>{code}{metadata}</data>\r\n",
-        escape(username),
-        escape(&Zeroizing::new(native_url_encode(password)))
+    let username = escape(username);
+    let password = native_url_encode(password);
+    // The vendor encoding emits only XML-safe ASCII. Allocate before writing secrets.
+    let mut xml = Zeroizing::new(String::with_capacity(
+        username.len() + password.len() + code.len() + metadata.len() + 80,
     ));
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("request", &xml)
-        .finish()
+    write!(
+        xml,
+        "<data><username>{username}</username><password>{}</password>{}{metadata}</data>\r\n",
+        password.as_str(),
+        code.as_str()
+    )
+    .expect("Writing to a String cannot fail");
+    Zeroizing::new(
+        url::form_urlencoded::Serializer::new(String::with_capacity(xml.len() * 3 + 8))
+            .append_pair("request", &xml)
+            .finish(),
+    )
 }
 
 pub fn login_succeeded(body: &str) -> Result<bool> {

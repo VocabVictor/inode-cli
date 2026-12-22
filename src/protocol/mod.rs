@@ -1,10 +1,12 @@
 mod client;
+mod control;
 mod discovery;
 pub use client::ClientInfo;
 mod errors;
 pub use errors::{authentication_error, authentication_summary};
 mod frames;
 mod password_prompt;
+mod proxy;
 mod session;
 mod transport;
 mod version;

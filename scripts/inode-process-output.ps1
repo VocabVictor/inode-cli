@@ -10,11 +10,13 @@ function Receive-InodeProcessOutput {
         @{ Reader = $Process.StandardError; Pending = $Process.StandardError.ReadLineAsync(); Done = $false }
     )
     $tail = [Text.StringBuilder]::new()
+    $tunnelReady = $false
     while (-not ($streams[0].Done -and $streams[1].Done)) {
         foreach ($stream in $streams) {
             while (-not $stream.Done -and $stream.Pending.IsCompleted) {
                 $line = $stream.Pending.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stream.Done = $true; break }
+                if ($line.StartsWith('Tunnel ready:', [StringComparison]::Ordinal)) { $tunnelReady = $true }
                 $null = & $OnLine $line
                 $null = $tail.AppendLine($line)
                 if ($tail.Length -gt 65536) {
@@ -28,5 +30,5 @@ function Receive-InodeProcessOutput {
         }
     }
     $Process.WaitForExit()
-    [pscustomobject]@{ Text = $tail.ToString(); ExitCode = $Process.ExitCode }
+    [pscustomobject]@{ Text = $tail.ToString(); ExitCode = $Process.ExitCode; TunnelReady = $tunnelReady }
 }

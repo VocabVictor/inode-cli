@@ -108,14 +108,14 @@ impl Model {
     fn forward(&self, glyph: &[f32]) -> Vec<f32> {
         // glyph: GH*GW = 28*20
         let p1 = maxpool2(
-            &relu(&conv(glyph, 1, GH, GW, &self.c1w, &self.c1b)),
+            &relu(conv(glyph, 1, GH, GW, &self.c1w, &self.c1b)),
             8,
             GH,
             GW,
         );
         // p1: 8 x 14 x 10
         let p2 = maxpool2(
-            &relu(&conv(&p1, 8, GH / 2, GW / 2, &self.c2w, &self.c2b)),
+            &relu(conv(&p1, 8, GH / 2, GW / 2, &self.c2w, &self.c2b)),
             16,
             GH / 2,
             GW / 2,
@@ -132,13 +132,13 @@ impl Model {
             }
             *logit = acc;
         }
-        softmax(&logits)
+        softmax(logits)
     }
 }
 
 /// 分割：前景掩码 -> 8连通域(面积>=25) -> 按 x 排序 -> 每个 bbox 覆盖率归一到 28x20
 fn segment(bytes: &[u8]) -> Option<Vec<Vec<f32>>> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgb8();
+    let img = crate::captcha_image::decode(bytes).ok()?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 || w > 2048 || h > 512 {
         return None;
@@ -154,17 +154,17 @@ fn segment(bytes: &[u8]) -> Option<Vec<Vec<f32>>> {
         }
     }
     // 8连通域
-    let mut lab = vec![0i32; w * h];
+    let mut visited = vec![false; w * h];
     let mut comps: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut pts = Vec::new();
     for sy in 0..h {
         for sx in 0..w {
-            if fg[sy * w + sx] && lab[sy * w + sx] == 0 {
-                let id = comps.len() as i32 + 1;
+            if fg[sy * w + sx] && !visited[sy * w + sx] {
                 stack.clear();
                 stack.push((sx, sy));
-                lab[sy * w + sx] = id;
-                let mut pts = Vec::new();
+                visited[sy * w + sx] = true;
+                pts.clear();
                 while let Some((cx, cy)) = stack.pop() {
                     pts.push((cx, cy));
                     for dy in -1i32..=1 {
@@ -175,21 +175,25 @@ fn segment(bytes: &[u8]) -> Option<Vec<Vec<f32>>> {
                                 continue;
                             }
                             let (nx, ny) = (nx as usize, ny as usize);
-                            if fg[ny * w + nx] && lab[ny * w + nx] == 0 {
-                                lab[ny * w + nx] = id;
+                            if fg[ny * w + nx] && !visited[ny * w + nx] {
+                                visited[ny * w + nx] = true;
                                 stack.push((nx, ny));
                             }
                         }
                     }
                 }
-                comps.push(pts);
+                if pts.len() >= 25 {
+                    if comps.len() == 4 {
+                        return None;
+                    }
+                    comps.push(std::mem::take(&mut pts));
+                }
             }
         }
     }
-    let mut big: Vec<&Vec<(usize, usize)>> = comps.iter().filter(|c| c.len() >= 25).collect();
-    big.sort_by_key(|c| c.iter().map(|p| p.0).min().unwrap());
+    comps.sort_by_key(|c| c.iter().map(|p| p.0).min().unwrap());
     let mut out = Vec::new();
-    for c in big {
+    for c in &comps {
         let x0 = c.iter().map(|p| p.0).min().unwrap();
         let x1 = c.iter().map(|p| p.0).max().unwrap();
         let y0 = c.iter().map(|p| p.1).min().unwrap();

@@ -1,13 +1,7 @@
 /// Classify gateway text without mistaking a future lockout warning for a current lockout.
 pub fn authentication_error(message: &str) -> &'static str {
     let message = message.to_lowercase();
-    if message.contains("验证码")
-        || message.contains("verify")
-        || message.contains("verification")
-        || message.contains("vldcode")
-    {
-        "verification code rejected"
-    } else if message.contains("will be locked") || message.contains("将被锁定") {
+    if message.contains("will be locked") || message.contains("将被锁定") {
         "authentication failed; gateway warns that further failures may lock the account"
     } else if [
         "is locked",
@@ -20,9 +14,62 @@ pub fn authentication_error(message: &str) -> &'static str {
     .any(|s| message.contains(s))
     {
         "account or source is locked"
+    } else if captcha_rejected(&message) {
+        "verification code rejected"
     } else {
         "authentication failed"
     }
+}
+
+/// A retry is allowed only for explicit CAPTCHA rejection and no credential or lockout signal.
+pub(super) fn captcha_rejected(message: &str) -> bool {
+    let message = message.to_lowercase();
+    if [
+        "password",
+        "username",
+        "user name",
+        "account",
+        "locked",
+        "lockout",
+        "attempt",
+        "authentication server",
+        "radius",
+        "密码",
+        "账号",
+        "帐户",
+        "账户",
+        "锁定",
+        "认证服务器",
+    ]
+    .iter()
+    .any(|word| message.contains(word))
+    {
+        return false;
+    }
+    [
+        "verification code rejected",
+        "verification code error",
+        "verification code is incorrect",
+        "verification code is wrong",
+        "incorrect verification code",
+        "invalid verification code",
+        "verification code expired",
+        "captcha rejected",
+        "captcha error",
+        "captcha incorrect",
+        "incorrect captcha",
+        "invalid captcha",
+        "captcha expired",
+        "vldcode error",
+        "verifycode error",
+        "验证码错误",
+        "验证码输入错误",
+        "验证码不正确",
+        "验证码无效",
+        "验证码已过期",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 /// Never echo arbitrary gateway text: it can include encoded credentials or cookies.
@@ -85,9 +132,51 @@ pub fn authentication_summary(message: &str) -> String {
     summary
 }
 
+pub(super) fn response_message(doc: &roxmltree::Document<'_>) -> String {
+    doc.descendants()
+        .filter(|n| n.is_element())
+        .filter(|n| {
+            [
+                "replymessage",
+                "errormsg",
+                "errormessage",
+                "message",
+                "reason",
+                "result",
+                "type",
+            ]
+            .contains(&n.tag_name().name().to_ascii_lowercase().as_str())
+        })
+        .filter_map(|n| n.text())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_captcha_rejections_allow_retries() {
+        for message in [
+            "failed Verification code rejected",
+            "Invalid CAPTCHA",
+            "验证码错误",
+        ] {
+            assert!(captcha_rejected(message), "{message}");
+        }
+        for message in [
+            "Error code 401",
+            "Verify your password",
+            "Invalid password or verification code",
+            "Verification code rejected; account will be locked",
+            "CAPTCHA",
+            "验证码错误，账号已锁定",
+        ] {
+            assert!(!captcha_rejected(message), "{message}");
+        }
+    }
 
     #[test]
     fn gateway_message_is_not_lost_or_confused_with_sensitive_fields() {
@@ -127,24 +216,4 @@ mod tests {
             assert!(!authentication_summary(&message).contains(untrusted));
         }
     }
-}
-pub(super) fn response_message(doc: &roxmltree::Document<'_>) -> String {
-    doc.descendants()
-        .filter(|n| n.is_element())
-        .filter(|n| {
-            [
-                "replymessage",
-                "errormsg",
-                "errormessage",
-                "message",
-                "reason",
-                "result",
-                "type",
-            ]
-            .contains(&n.tag_name().name().to_ascii_lowercase().as_str())
-        })
-        .filter_map(|n| n.text())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }

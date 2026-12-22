@@ -63,7 +63,7 @@ impl Session {
     ) -> Result<LoginOutcome> {
         let client = ClientInfo::local(&self.gateway).await?;
         let body = self
-            .request(
+            .request_sensitive(
                 info.login.clone(),
                 Some(login_body_with_client(
                     username,
@@ -89,27 +89,11 @@ impl Session {
             ),
             _ => {}
         }
-        let message = super::errors::response_message(&doc);
-        if ["verify", "vldcode", "code", "captcha", "验证码"]
-            .iter()
-            .any(|k| message.contains(k))
-        {
+        let message = Zeroizing::new(super::errors::response_message(&doc));
+        if super::errors::captcha_rejected(&message) {
             Ok(LoginOutcome::VerifyCode)
         } else {
-            let fields = doc
-                .descendants()
-                .filter(|n| n.is_element() && !n.children().any(|c| c.is_element()))
-                .map(|n| n.tag_name().name())
-                .filter(|s| {
-                    s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
-                .take(16)
-                .collect::<Vec<_>>()
-                .join(",");
-            Ok(LoginOutcome::Other(format!(
-                "{}; response fields: {fields}",
-                authentication_summary(message.trim())
-            )))
+            Ok(LoginOutcome::Other(authentication_summary(message.trim())))
         }
     }
 
@@ -125,6 +109,11 @@ impl Session {
         max_fetch: usize,
         max_submit: usize,
     ) -> Result<()> {
+        ensure!(
+            (0.0..=1.0).contains(&threshold),
+            "CAPTCHA confidence must be a finite number between 0 and 1"
+        );
+        ensure!(max_submit > 0, "CAPTCHA submission limit must be positive");
         let captcha_url = info
             .captcha
             .clone()
@@ -140,10 +129,11 @@ impl Session {
             let Some((code, conf)) = model.solve(&bytes) else {
                 continue; // 分割不出 4 个字形，换图
             };
+            let code = Zeroizing::new(code);
             if conf > best_seen {
                 best_seen = conf;
             }
-            if conf < threshold {
+            if !conf.is_finite() || conf < threshold {
                 continue; // 低置信，免费换图
             }
             match self
@@ -151,14 +141,12 @@ impl Session {
                 .await?
             {
                 LoginOutcome::Success => {
-                    eprintln!("CAPTCHA auto-solved: {code} (confidence {conf:.2})");
+                    eprintln!("CAPTCHA auto-solved (confidence {conf:.2})");
                     return Ok(());
                 }
                 LoginOutcome::VerifyCode => {
                     submits += 1;
-                    eprintln!(
-                        "CAPTCHA {code} rejected (submit {submits}/{max_submit}); refetching"
-                    );
+                    eprintln!("CAPTCHA rejected (submit {submits}/{max_submit}); refetching");
                     if submits >= max_submit {
                         bail!(
                             "CAPTCHA auto-recognition failed {max_submit} submissions; stopping to avoid lockout"
@@ -179,16 +167,27 @@ impl Session {
             .cookies(&self.gateway)
             .context("Missing tunnel session cookie")?;
         let value = cookie.to_str()?;
+        let mut matches = value
+            .split(';')
+            .filter_map(|v| v.trim().strip_prefix("svpnginfo="));
         ensure!(
-            value.split(';').any(|v| v.trim().starts_with("svpnginfo=")),
-            "Missing svpnginfo cookie"
+            matches.next().is_some_and(|v| !v.is_empty()) && matches.next().is_none(),
+            "Missing or ambiguous svpnginfo cookie"
         );
         ensure!(!value.contains(['\r', '\n']), "Invalid cookie header");
         Ok(Zeroizing::new(value.to_owned()))
     }
 
     pub async fn open_tunnel(&self) -> Result<(Tunnel, TunnelParams, Vec<u8>)> {
-        let mut stream = self.tls_stream().await?;
+        self.open_tunnel_with_routes(&[]).await
+    }
+
+    pub async fn open_tunnel_with_routes(
+        &self,
+        routes: &[ipnet::Ipv4Net],
+    ) -> Result<(Tunnel, TunnelParams, Vec<u8>)> {
+        self.control.lock().await.take();
+        let mut stream = self.tls_stream_for_routes(routes).await?;
         let authority = &self.gateway[url::Position::BeforeHost..url::Position::AfterPort];
         let request = Zeroizing::new(format!(
             "NET_EXTEND / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: SSLVPN-Client/7.0\r\nCookie: {}\r\nContent-Length: 0\r\n\r\n",
