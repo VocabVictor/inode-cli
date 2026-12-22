@@ -179,6 +179,7 @@ async fn main() -> Result<()> {
             "--reconnect-attempts",
             "0",
         ])
+        .args(std::env::args().skip(2))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

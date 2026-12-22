@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use image::{ImageReader, imageops::FilterType};
-use std::io::{Cursor, IsTerminal, Write};
+use image::{DynamicImage, imageops::FilterType};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 pub fn display(bytes: &[u8], path: Option<&Path>, columns: u32) -> Result<()> {
+    let image = inode_cli::captcha_image::decode(bytes)?;
     if let Some(path) = path {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -11,11 +12,11 @@ pub fn display(bytes: &[u8], path: Option<&Path>, columns: u32) -> Result<()> {
             .open(path)
             .context("CAPTCHA file must not already exist")?;
         file.write_all(bytes)?;
-        eprintln!("CAPTCHA saved: {}", path.display());
+        eprintln!("CAPTCHA saved: {path:?}");
     }
     if std::io::stderr().is_terminal() {
         let mut output = std::io::stderr().lock();
-        render(bytes, columns, &mut output)?;
+        render(image, columns, &mut output)?;
         output.flush()?;
     } else {
         ensure!(
@@ -26,16 +27,11 @@ pub fn display(bytes: &[u8], path: Option<&Path>, columns: u32) -> Result<()> {
     Ok(())
 }
 
-fn render(bytes: &[u8], columns: u32, output: &mut impl Write) -> Result<()> {
-    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let (width, height) = reader.into_dimensions()?;
-    ensure!(
-        width > 0 && height > 0 && width <= 2048 && height <= 512,
-        "CAPTCHA dimensions are unsupported"
-    );
+fn render(image: DynamicImage, columns: u32, output: &mut impl Write) -> Result<()> {
+    let (width, height) = (image.width(), image.height());
     let columns = columns.clamp(2, 160);
     let rows = (height * columns / width).clamp(2, 64);
-    let image = image::load_from_memory(bytes)?
+    let image = image
         .resize_exact(columns, rows, FilterType::Nearest)
         .to_rgba8();
     let rgb = |x, y| {
@@ -61,6 +57,7 @@ fn render(bytes: &[u8], columns: u32, output: &mut impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn terminal_renders_color_and_resets_attributes() {
@@ -70,7 +67,12 @@ mod tests {
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let mut result = Vec::new();
-        render(png.get_ref(), 2, &mut result).unwrap();
+        render(
+            inode_cli::captcha_image::decode(png.get_ref()).unwrap(),
+            2,
+            &mut result,
+        )
+        .unwrap();
         let result = String::from_utf8(result).unwrap();
         assert!(result.contains("\x1b[38;2;255;0;0m\x1b[48;2;0;0;255m▀"));
         assert!(result.contains("38;2;255;255;255m"));

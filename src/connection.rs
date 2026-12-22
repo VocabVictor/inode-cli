@@ -9,6 +9,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
 };
+#[cfg(target_os = "linux")]
+mod offload;
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -38,15 +40,20 @@ fn stop_signal() -> oneshot::Receiver<()> {
 
 pub(super) async fn connected(session: &Session, args: &ConnectArgs) -> Result<()> {
     let platform = platform::current()?;
-    let host = session.gateway.host_str().unwrap();
-    let addresses: Vec<_> =
-        tokio::net::lookup_host((host, session.gateway.port_or_known_default().unwrap()))
-            .await?
-            .map(|s| s.ip())
-            .collect();
+    let mut addresses = session.protected_addresses().await?;
     platform::validate_routes(&args.route, &addresses)?;
     let (stream, params, pending) = session.open_tunnel().await?;
+    addresses.push(Session::tunnel_peer(&stream)?);
     let address = params.address.context("Tunnel IPADDRESS header missing")?;
+    ensure!(
+        !addresses.contains(&address.into()),
+        "Assigned VPN address conflicts with gateway or proxy"
+    );
+    ensure!(
+        !getifaddrs::getifaddrs()?
+            .any(|interface| interface.address.ip_addr() == Some(address.into())),
+        "Assigned VPN address already exists on this host"
+    );
     announce(&params);
     let routes = requested_routes(args, &params)?;
     platform::validate_routes(&routes, &addresses)?;
@@ -57,16 +64,13 @@ pub(super) async fn connected(session: &Session, args: &ConnectArgs) -> Result<(
     if platform != Platform::Macos {
         builder = builder.name(format!("inode{}", std::process::id()));
     }
+    #[cfg(target_os = "linux")]
+    if args.linux_offload {
+        builder = builder.offload(true);
+    }
     #[cfg(target_os = "windows")]
     {
-        let dll = std::env::current_exe()?
-            .parent()
-            .context("Executable directory missing")?
-            .join("wintun.dll");
-        ensure!(
-            dll.is_file(),
-            "Place the official architecture-matching wintun.dll next to inode.exe"
-        );
+        let dll = platform::wintun_path()?;
         builder = builder.wintun_file(dll.to_string_lossy().into_owned());
     }
     let device = builder.build_async().context(
@@ -86,7 +90,7 @@ pub(super) async fn connected(session: &Session, args: &ConnectArgs) -> Result<(
         // 有活隧道就先跑它；隧道断了只记一次失败，然后落到下面的重连。
         if let Some((stream, pending)) = current.take() {
             let lost = tokio::select! {
-                result = forward(&device, stream, pending, session.timeout) => result,
+                result = forward(&device, stream, pending, session.timeout, args) => result,
                 _ = &mut stop => {eprintln!("Disconnecting."); return Ok(());}
             };
             let lost = match lost {
@@ -113,7 +117,11 @@ pub(super) async fn connected(session: &Session, args: &ConnectArgs) -> Result<(
         // 复用已有会话 Cookie 重开隧道；接口和路由保持不动。
         // 重连本身失败也要继续退避重试，直到用尽 --reconnect-attempts。
         let opened = tokio::select! {
-            result = session.open_tunnel() => result,
+            result = async {
+                let tunnel = session.open_tunnel_with_routes(&routes).await?;
+                platform::validate_routes(&routes, &[Session::tunnel_peer(&tunnel.0)?])?;
+                Ok::<_, anyhow::Error>(tunnel)
+            } => result,
             _ = &mut stop => {eprintln!("Disconnecting."); return Ok(());}
         };
         let (stream, reassigned, pending) = match opened {
@@ -165,8 +173,11 @@ fn announce(params: &TunnelParams) {
         let list: Vec<_> = params.routes.iter().map(|r| r.to_string()).collect();
         eprintln!("Gateway offers routes: {}", list.join(", "));
     }
-    for entry in &params.unparsed_routes {
-        eprintln!("Ignoring unparsable gateway route: {entry}");
+    if !params.unparsed_routes.is_empty() {
+        eprintln!(
+            "Ignoring {} unparsable gateway route(s)",
+            params.unparsed_routes.len()
+        );
     }
 }
 
@@ -179,6 +190,7 @@ fn requested_routes(args: &ConnectArgs, params: &TunnelParams) -> Result<Vec<ipn
     let mut routes = args.route.clone();
     for route in &params.routes {
         if !routes.contains(route) {
+            platform::validate_advertised_route(*route)?;
             routes.push(*route);
         }
     }
@@ -195,20 +207,27 @@ async fn forward(
     stream: protocol::Tunnel,
     pending: Vec<u8>,
     write_timeout: Duration,
+    _args: &ConnectArgs,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if _args.linux_offload {
+        return offload::forward(device, stream, pending, write_timeout, _args.mtu).await;
+    }
     let (mut read, mut write) = tokio::io::split(stream);
     let receive = async {
         // 每条隧道都从干净的帧解码器开始，不继承上一条的半截帧。
         let mut decoder = Frames::default();
-        for packet in decoder.feed(&pending)? {
-            device.send(&packet).await?;
+        decoder.push(&pending);
+        while let Some(packet) = decoder.next_packet()? {
+            device.send(packet).await?;
         }
         let mut buf = vec![0; 65536];
         loop {
             let n = read.read(&mut buf).await?;
             ensure!(n > 0, "VPN gateway disconnected");
-            for packet in decoder.feed(&buf[..n])? {
-                device.send(&packet).await?;
+            decoder.push(&buf[..n]);
+            while let Some(packet) = decoder.next_packet()? {
+                device.send(packet).await?;
             }
         }
         #[allow(unreachable_code)]
@@ -216,13 +235,29 @@ async fn forward(
     };
     let transmit = async {
         let mut buf = vec![0; 65535];
+        let mut batch = Vec::with_capacity(65539);
         loop {
             let n = device.recv(&mut buf).await?;
             if n == 0 || buf[0] >> 4 != 4 {
                 continue;
             } // This protocol implementation is IPv4-only.
-            let packet = protocol::frame(&buf[..n])?;
-            tokio::time::timeout(write_timeout, write.write_all(&packet)).await??;
+            batch.clear();
+            protocol::append_frame(&mut batch, &buf[..n])?;
+            // Drain only packets already available. Sparse traffic is sent immediately.
+            for _ in 0..31 {
+                if batch.len() >= 16 * 1024 {
+                    break;
+                }
+                match device.try_recv(&mut buf) {
+                    Ok(n) if n != 0 && buf[0] >> 4 == 4 => {
+                        protocol::append_frame(&mut batch, &buf[..n])?;
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            tokio::time::timeout(write_timeout, write.write_all(&batch)).await??;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
